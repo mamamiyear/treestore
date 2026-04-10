@@ -7,17 +7,19 @@ import (
 	"gorm.io/gorm"
 )
 
+// SQLiteStore wraps GormStore and owns the SQLite connection it opens.
 type SQLiteStore struct {
 	*GormStore
 }
 
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
-	gormDB, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{TranslateError: true})
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-
-	store, err := NewGormStore(gormDB, defaultNamespace)
+	store, err := openOwnedGormStore(defaultNamespace, func() (*gorm.DB, error) {
+		gormDB, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{TranslateError: true})
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
+		}
+		return gormDB, nil
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -28,17 +30,8 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 // Close closes the store state first, then releases the SQLite connection that
 // is created and owned by SQLiteStore itself.
 func (s *SQLiteStore) Close() error {
-	if s == nil || s.GormStore == nil {
+	if s == nil {
 		return nil
 	}
-	if s.closed.Load() {
-		return nil
-	}
-	if err := s.GormStore.Close(); err != nil {
-		return err
-	}
-	if s.sqlDB == nil {
-		return nil
-	}
-	return s.sqlDB.Close()
+	return closeOwnedGormStore(s.GormStore)
 }
