@@ -18,13 +18,21 @@ import (
 const defaultNamespace = "default"
 
 type GormStore struct {
-	db        *gorm.DB
-	sqlDB     *sql.DB
-	namespace string
-	closed    atomic.Bool
+	db           *gorm.DB
+	sqlDB        *sql.DB
+	namespace    string
+	readLimiter  *operationLimiter
+	writeLimiter *operationLimiter
+	closed       atomic.Bool
 }
 
 func NewGormStore(db *gorm.DB, namespace string) (*GormStore, error) {
+	return NewGormStoreWithOptions(db, namespace, StoreConcurrencyOptions{})
+}
+
+// NewGormStoreWithOptions creates a store with per-instance read and write
+// concurrency limits while keeping the supplied gorm.DB externally managed.
+func NewGormStoreWithOptions(db *gorm.DB, namespace string, options StoreConcurrencyOptions) (*GormStore, error) {
 	if db == nil {
 		return nil, fmt.Errorf("db is nil")
 	}
@@ -41,10 +49,14 @@ func NewGormStore(db *gorm.DB, namespace string) (*GormStore, error) {
 		sqlDB = raw
 	}
 
+	options = normalizeStoreConcurrencyOptions(options)
+
 	return &GormStore{
-		db:        db,
-		sqlDB:     sqlDB,
-		namespace: namespace,
+		db:           db,
+		sqlDB:        sqlDB,
+		namespace:    namespace,
+		readLimiter:  newOperationLimiter(options.ReadConcurrency, options.DisableLimiting),
+		writeLimiter: newOperationLimiter(options.WriteConcurrency, options.DisableLimiting),
 	}, nil
 }
 
@@ -59,270 +71,288 @@ func (s *GormStore) Close() error {
 }
 
 func (s *GormStore) Put(ctx context.Context, key string, value any) (uint64, error) {
-	if s.closed.Load() {
-		return 0, types.ErrStoreClosed
-	}
+	var version uint64
+	err := s.withWriteLimit(ctx, func() error {
+		segments, err := parseKeyNonEmpty(key)
+		if err != nil {
+			return err
+		}
 
-	segments, err := parseKeyNonEmpty(key)
+		valueJSON, err := json.Marshal(value)
+		if err != nil {
+			return fmt.Errorf("marshal value: %w", err)
+		}
+
+		for range 8 {
+			var newVersion uint64
+			err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+				node, err := ensurePath(tx, s.namespace, segments)
+				if err != nil {
+					return err
+				}
+
+				oldLatest := node.LatestVersion
+				newVersion = oldLatest + 1
+
+				if err := createVersionRecord(tx, node.ID, newVersion, valueJSON); err != nil {
+					return err
+				}
+
+				result := tx.Model(&kvNode{}).
+					Where("id = ? AND latest_version = ?", node.ID, oldLatest).
+					Updates(map[string]any{
+						"latest_version": newVersion,
+					})
+				if result.Error != nil {
+					return fmt.Errorf("update latest version: %w", result.Error)
+				}
+				if result.RowsAffected == 0 {
+					return types.ErrWriteConflict
+				}
+
+				return nil
+			})
+
+			if err == nil {
+				version = newVersion
+				return nil
+			}
+			if errors.Is(err, types.ErrWriteConflict) {
+				continue
+			}
+			return err
+		}
+
+		return types.ErrWriteConflict
+	})
 	if err != nil {
 		return 0, err
 	}
-
-	valueJSON, err := json.Marshal(value)
-	if err != nil {
-		return 0, fmt.Errorf("marshal value: %w", err)
-	}
-
-	for range 8 {
-		var newVersion uint64
-		err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			node, err := ensurePath(tx, s.namespace, segments)
-			if err != nil {
-				return err
-			}
-
-			oldLatest := node.LatestVersion
-			newVersion = oldLatest + 1
-
-			if err := createVersionRecord(tx, node.ID, newVersion, valueJSON); err != nil {
-				return err
-			}
-
-			result := tx.Model(&kvNode{}).
-				Where("id = ? AND latest_version = ?", node.ID, oldLatest).
-				Updates(map[string]any{
-					"latest_version": newVersion,
-				})
-			if result.Error != nil {
-				return fmt.Errorf("update latest version: %w", result.Error)
-			}
-			if result.RowsAffected == 0 {
-				return types.ErrWriteConflict
-			}
-
-			return nil
-		})
-
-		if err == nil {
-			return newVersion, nil
-		}
-		if errors.Is(err, types.ErrWriteConflict) {
-			continue
-		}
-		return 0, err
-	}
-
-	return 0, types.ErrWriteConflict
+	return version, nil
 }
 
 func (s *GormStore) Get(ctx context.Context, key string) (json.RawMessage, uint64, error) {
-	if s.closed.Load() {
-		return nil, 0, types.ErrStoreClosed
-	}
+	var raw json.RawMessage
+	var version uint64
+	err := s.withReadLimit(ctx, func() error {
+		segments, err := parseKeyNonEmpty(key)
+		if err != nil {
+			return err
+		}
 
-	segments, err := parseKeyNonEmpty(key)
+		path := strings.Join(segments, ".")
+		var node kvNode
+		if err := s.db.WithContext(ctx).
+			Where("namespace = ? AND path = ?", s.namespace, path).
+			First(&node).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return types.ErrNodeNotFound
+			}
+			return fmt.Errorf("get node: %w", err)
+		}
+
+		if node.CurrentVersion == 0 {
+			return types.ErrNoCurrentVersion
+		}
+
+		var ver kvNodeVersion
+		if err := s.db.WithContext(ctx).
+			Where("node_id = ? AND version = ?", node.ID, node.CurrentVersion).
+			First(&ver).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return types.ErrVersionNotFound
+			}
+			return fmt.Errorf("get version: %w", err)
+		}
+
+		raw = json.RawMessage(ver.ValueJSON)
+		version = node.CurrentVersion
+		return nil
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-
-	path := strings.Join(segments, ".")
-	var node kvNode
-	if err := s.db.WithContext(ctx).
-		Where("namespace = ? AND path = ?", s.namespace, path).
-		First(&node).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, 0, types.ErrNodeNotFound
-		}
-		return nil, 0, fmt.Errorf("get node: %w", err)
-	}
-
-	if node.CurrentVersion == 0 {
-		return nil, 0, types.ErrNoCurrentVersion
-	}
-
-	var ver kvNodeVersion
-	if err := s.db.WithContext(ctx).
-		Where("node_id = ? AND version = ?", node.ID, node.CurrentVersion).
-		First(&ver).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, 0, types.ErrVersionNotFound
-		}
-		return nil, 0, fmt.Errorf("get version: %w", err)
-	}
-
-	return json.RawMessage(ver.ValueJSON), node.CurrentVersion, nil
+	return raw, version, nil
 }
 
 func (s *GormStore) GetVersion(ctx context.Context, key string, version uint64) (json.RawMessage, error) {
-	if s.closed.Load() {
-		return nil, types.ErrStoreClosed
-	}
-	if version == 0 {
-		return nil, types.ErrVersionNotFound
-	}
+	var raw json.RawMessage
+	err := s.withReadLimit(ctx, func() error {
+		if version == 0 {
+			return types.ErrVersionNotFound
+		}
 
-	node, err := s.getNode(ctx, key)
+		node, err := s.getNode(ctx, key)
+		if err != nil {
+			return err
+		}
+
+		var ver kvNodeVersion
+		if err := s.db.WithContext(ctx).
+			Where("node_id = ? AND version = ?", node.ID, version).
+			First(&ver).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return types.ErrVersionNotFound
+			}
+			return fmt.Errorf("get version: %w", err)
+		}
+
+		raw = json.RawMessage(ver.ValueJSON)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	var ver kvNodeVersion
-	if err := s.db.WithContext(ctx).
-		Where("node_id = ? AND version = ?", node.ID, version).
-		First(&ver).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return nil, types.ErrVersionNotFound
-		}
-		return nil, fmt.Errorf("get version: %w", err)
-	}
-
-	return json.RawMessage(ver.ValueJSON), nil
+	return raw, nil
 }
 
 func (s *GormStore) ListVersions(ctx context.Context, key string) ([]types.VersionInfo, error) {
-	if s.closed.Load() {
-		return nil, types.ErrStoreClosed
-	}
+	var out []types.VersionInfo
+	err := s.withReadLimit(ctx, func() error {
+		node, err := s.getNode(ctx, key)
+		if err != nil {
+			return err
+		}
 
-	node, err := s.getNode(ctx, key)
+		var rows []kvNodeVersion
+		if err := s.db.WithContext(ctx).
+			Where("node_id = ?", node.ID).
+			Order("version ASC").
+			Find(&rows).Error; err != nil {
+			return fmt.Errorf("list versions: %w", err)
+		}
+
+		out = make([]types.VersionInfo, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, types.VersionInfo{
+				Version:   r.Version,
+				CreatedAt: r.CreatedAt,
+			})
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-
-	var rows []kvNodeVersion
-	if err := s.db.WithContext(ctx).
-		Where("node_id = ?", node.ID).
-		Order("version ASC").
-		Find(&rows).Error; err != nil {
-		return nil, fmt.Errorf("list versions: %w", err)
-	}
-
-	out := make([]types.VersionInfo, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, types.VersionInfo{
-			Version:   r.Version,
-			CreatedAt: r.CreatedAt,
-		})
 	}
 	return out, nil
 }
 
 func (s *GormStore) SetCurrentVersion(ctx context.Context, key string, version uint64) error {
-	if s.closed.Load() {
-		return types.ErrStoreClosed
-	}
-	if version == 0 {
-		return types.ErrVersionNotFound
-	}
-
-	node, err := s.getNode(ctx, key)
-	if err != nil {
-		return err
-	}
-
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var count int64
-		if err := tx.Model(&kvNodeVersion{}).
-			Where("node_id = ? AND version = ?", node.ID, version).
-			Count(&count).Error; err != nil {
-			return fmt.Errorf("check version exists: %w", err)
-		}
-		if count == 0 {
+	return s.withWriteLimit(ctx, func() error {
+		if version == 0 {
 			return types.ErrVersionNotFound
 		}
 
-		if err := tx.Model(&kvNode{}).
-			Where("id = ?", node.ID).
-			Updates(map[string]any{
-				"current_version": version,
-			}).Error; err != nil {
-			return fmt.Errorf("set current version: %w", err)
+		node, err := s.getNode(ctx, key)
+		if err != nil {
+			return err
 		}
 
-		return nil
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var count int64
+			if err := tx.Model(&kvNodeVersion{}).
+				Where("node_id = ? AND version = ?", node.ID, version).
+				Count(&count).Error; err != nil {
+				return fmt.Errorf("check version exists: %w", err)
+			}
+			if count == 0 {
+				return types.ErrVersionNotFound
+			}
+
+			if err := tx.Model(&kvNode{}).
+				Where("id = ?", node.ID).
+				Updates(map[string]any{
+					"current_version": version,
+				}).Error; err != nil {
+				return fmt.Errorf("set current version: %w", err)
+			}
+
+			return nil
+		})
 	})
 }
 
 func (s *GormStore) ListChildren(ctx context.Context, key string) ([]types.Child, error) {
-	if s.closed.Load() {
-		return nil, types.ErrStoreClosed
-	}
-
-	var parentID *uint
-	var parentPath string
-	if key != "" {
-		segments, err := parseKeyNonEmpty(key)
-		if err != nil {
-			return nil, err
-		}
-		parentPath = strings.Join(segments, ".")
-
-		var node kvNode
-		if err := s.db.WithContext(ctx).
-			Where("namespace = ? AND path = ?", s.namespace, parentPath).
-			First(&node).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return nil, types.ErrNodeNotFound
+	var out []types.Child
+	err := s.withReadLimit(ctx, func() error {
+		var parentID *uint
+		var parentPath string
+		if key != "" {
+			segments, err := parseKeyNonEmpty(key)
+			if err != nil {
+				return err
 			}
-			return nil, fmt.Errorf("get parent: %w", err)
-		}
-		parentID = &node.ID
-	}
+			parentPath = strings.Join(segments, ".")
 
-	var nodes []kvNode
-	q := s.db.WithContext(ctx).Where("namespace = ? AND parent_id IS NULL", s.namespace)
-	if parentID != nil {
-		q = s.db.WithContext(ctx).Where("namespace = ? AND parent_id = ?", s.namespace, *parentID)
-	}
-	if err := q.Order("path ASC").Find(&nodes).Error; err != nil {
-		return nil, fmt.Errorf("list children: %w", err)
-	}
-
-	out := make([]types.Child, 0, len(nodes))
-	for _, n := range nodes {
-		name := n.Path
-		if parentPath != "" {
-			name = strings.TrimPrefix(n.Path, parentPath+".")
-		} else if idx := strings.LastIndex(n.Path, "."); idx >= 0 {
-			name = n.Path[idx+1:]
+			var node kvNode
+			if err := s.db.WithContext(ctx).
+				Where("namespace = ? AND path = ?", s.namespace, parentPath).
+				First(&node).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return types.ErrNodeNotFound
+				}
+				return fmt.Errorf("get parent: %w", err)
+			}
+			parentID = &node.ID
 		}
-		out = append(out, types.Child{
-			Key:  n.Path,
-			Name: name,
-		})
+
+		var nodes []kvNode
+		q := s.db.WithContext(ctx).Where("namespace = ? AND parent_id IS NULL", s.namespace)
+		if parentID != nil {
+			q = s.db.WithContext(ctx).Where("namespace = ? AND parent_id = ?", s.namespace, *parentID)
+		}
+		if err := q.Order("path ASC").Find(&nodes).Error; err != nil {
+			return fmt.Errorf("list children: %w", err)
+		}
+
+		out = make([]types.Child, 0, len(nodes))
+		for _, n := range nodes {
+			name := n.Path
+			if parentPath != "" {
+				name = strings.TrimPrefix(n.Path, parentPath+".")
+			} else if idx := strings.LastIndex(n.Path, "."); idx >= 0 {
+				name = n.Path[idx+1:]
+			}
+			out = append(out, types.Child{
+				Key:  n.Path,
+				Name: name,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
 func (s *GormStore) Delete(ctx context.Context, key string) error {
-	if s.closed.Load() {
-		return types.ErrStoreClosed
-	}
-
-	node, err := s.getNode(ctx, key)
-	if err != nil {
-		return err
-	}
-
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var count int64
-		if err := tx.Model(&kvNode{}).
-			Where("namespace = ? AND parent_id = ?", s.namespace, node.ID).
-			Count(&count).Error; err != nil {
-			return fmt.Errorf("check children: %w", err)
-		}
-		if count > 0 {
-			return types.ErrNodeHasChildren
+	return s.withWriteLimit(ctx, func() error {
+		node, err := s.getNode(ctx, key)
+		if err != nil {
+			return err
 		}
 
-		if err := tx.Unscoped().Where("node_id = ?", node.ID).Delete(&kvNodeVersion{}).Error; err != nil {
-			return fmt.Errorf("delete versions: %w", err)
-		}
-		if err := tx.Unscoped().Where("id = ?", node.ID).Delete(&kvNode{}).Error; err != nil {
-			return fmt.Errorf("delete node: %w", err)
-		}
+		return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var count int64
+			if err := tx.Model(&kvNode{}).
+				Where("namespace = ? AND parent_id = ?", s.namespace, node.ID).
+				Count(&count).Error; err != nil {
+				return fmt.Errorf("check children: %w", err)
+			}
+			if count > 0 {
+				return types.ErrNodeHasChildren
+			}
 
-		return nil
+			if err := tx.Unscoped().Where("node_id = ?", node.ID).Delete(&kvNodeVersion{}).Error; err != nil {
+				return fmt.Errorf("delete versions: %w", err)
+			}
+			if err := tx.Unscoped().Where("id = ?", node.ID).Delete(&kvNode{}).Error; err != nil {
+				return fmt.Errorf("delete node: %w", err)
+			}
+
+			return nil
+		})
 	})
 }
 
@@ -415,6 +445,30 @@ func normalizeVersionCreateError(err error) error {
 	}
 
 	return fmt.Errorf("create version: %w", err)
+}
+
+func (s *GormStore) withReadLimit(ctx context.Context, fn func() error) error {
+	return s.withLimiter(ctx, s.readLimiter, fn)
+}
+
+func (s *GormStore) withWriteLimit(ctx context.Context, fn func() error) error {
+	return s.withLimiter(ctx, s.writeLimiter, fn)
+}
+
+func (s *GormStore) withLimiter(ctx context.Context, limiter *operationLimiter, fn func() error) error {
+	if s.closed.Load() {
+		return types.ErrStoreClosed
+	}
+	if err := limiter.acquire(ctx); err != nil {
+		return err
+	}
+	defer limiter.release()
+
+	if s.closed.Load() {
+		return types.ErrStoreClosed
+	}
+
+	return fn()
 }
 
 func parseKeyNonEmpty(key string) ([]string, error) {

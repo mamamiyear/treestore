@@ -13,7 +13,13 @@ type SQLiteStore struct {
 }
 
 func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
-	store, err := openOwnedGormStore(defaultNamespace, func() (*gorm.DB, error) {
+	return NewSQLiteStoreWithOptions(dbPath, StoreConcurrencyOptions{})
+}
+
+// NewSQLiteStoreWithOptions creates a SQLite-backed store with per-instance
+// concurrency settings.
+func NewSQLiteStoreWithOptions(dbPath string, options StoreConcurrencyOptions) (*SQLiteStore, error) {
+	store, err := openOwnedGormStoreWithOptions(defaultNamespace, options, func() (*gorm.DB, error) {
 		gormDB, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{TranslateError: true})
 		if err != nil {
 			return nil, fmt.Errorf("open sqlite: %w", err)

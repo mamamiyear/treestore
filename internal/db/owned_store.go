@@ -2,16 +2,20 @@ package db
 
 import "gorm.io/gorm"
 
-// openOwnedGormStore centralizes the lifecycle for stores that create and own
-// their own gorm/sql connections, so driver-specific constructors only need to
-// focus on building the dialector and connection settings.
-func openOwnedGormStore(namespace string, open func() (*gorm.DB, error)) (*GormStore, error) {
+// openOwnedGormStoreWithOptions matches openOwnedGormStore but allows callers
+// to provide per-instance concurrency options while keeping connection ownership
+// with the wrapper store.
+func openOwnedGormStoreWithOptions(
+	namespace string,
+	options StoreConcurrencyOptions,
+	open func() (*gorm.DB, error),
+) (*GormStore, error) {
 	gormDB, err := open()
 	if err != nil {
 		return nil, err
 	}
 
-	store, err := NewGormStore(gormDB, namespace)
+	store, err := NewGormStoreWithOptions(gormDB, namespace, options)
 	if err != nil {
 		if sqlDB, dbErr := gormDB.DB(); dbErr == nil {
 			_ = sqlDB.Close()

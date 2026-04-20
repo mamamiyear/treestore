@@ -17,14 +17,15 @@ const defaultMySQLPort = 3306
 // Keeping the normalization in one place lets the public factory stay simple
 // while preserving a single MySQL dialing policy across the project.
 type MySQLConfig struct {
-	DSN       string
-	Addr      string
-	Port      int
-	Database  string
-	Username  string
-	Password  string
-	Params    map[string]string
-	Namespace string
+	DSN         string
+	Addr        string
+	Port        int
+	Database    string
+	Username    string
+	Password    string
+	Params      map[string]string
+	Namespace   string
+	Concurrency StoreConcurrencyOptions
 }
 
 // MySQLStore wraps GormStore and owns the MySQL connection it opens.
@@ -38,7 +39,7 @@ func NewMySQLStore(config MySQLConfig) (*MySQLStore, error) {
 		return nil, err
 	}
 
-	store, err := openOwnedGormStore(config.Namespace, func() (*gorm.DB, error) {
+	store, err := openOwnedGormStoreWithOptions(config.Namespace, config.Concurrency, func() (*gorm.DB, error) {
 		gormDB, openErr := gorm.Open(mysql.Open(dsn), &gorm.Config{TranslateError: true})
 		if openErr != nil {
 			return nil, fmt.Errorf("open mysql: %w", openErr)

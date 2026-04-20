@@ -16,14 +16,15 @@ const defaultPostgresPort = 5432
 // fields. This keeps URL assembly and default query options isolated from the
 // store implementation itself.
 type PostgresConfig struct {
-	DSN       string
-	Addr      string
-	Port      int
-	Database  string
-	Username  string
-	Password  string
-	Params    map[string]string
-	Namespace string
+	DSN         string
+	Addr        string
+	Port        int
+	Database    string
+	Username    string
+	Password    string
+	Params      map[string]string
+	Namespace   string
+	Concurrency StoreConcurrencyOptions
 }
 
 // PostgresStore wraps GormStore and owns the PostgreSQL connection it opens.
@@ -37,7 +38,7 @@ func NewPostgresStore(config PostgresConfig) (*PostgresStore, error) {
 		return nil, err
 	}
 
-	store, err := openOwnedGormStore(config.Namespace, func() (*gorm.DB, error) {
+	store, err := openOwnedGormStoreWithOptions(config.Namespace, config.Concurrency, func() (*gorm.DB, error) {
 		gormDB, openErr := gorm.Open(postgres.Open(dsn), &gorm.Config{TranslateError: true})
 		if openErr != nil {
 			return nil, fmt.Errorf("open postgres: %w", openErr)
