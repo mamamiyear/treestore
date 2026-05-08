@@ -2,6 +2,8 @@
 package kv
 
 import (
+	"log/slog"
+
 	"github.com/mamamiyear/treestore/internal/db"
 	"github.com/mamamiyear/treestore/pkg/kv/types"
 
@@ -17,6 +19,15 @@ type StoreConcurrencyOptions struct {
 	DisableLimiting  bool
 }
 
+// SQLiteConfig groups the options used when the package creates the SQLite
+// gorm.DB internally. Logger is optional and does not affect externally managed
+// gorm.DB instances.
+type SQLiteConfig struct {
+	Path        string
+	Concurrency StoreConcurrencyOptions
+	Logger      *slog.Logger
+}
+
 // MySQLConfig supports creating a store from either a full DSN or discrete
 // connection fields. Namespace is optional and falls back to the store default.
 type MySQLConfig struct {
@@ -29,6 +40,7 @@ type MySQLConfig struct {
 	Params      map[string]string
 	Namespace   string
 	Concurrency StoreConcurrencyOptions
+	Logger      *slog.Logger
 }
 
 // PostgresConfig supports creating a store from either a full DSN or discrete
@@ -43,6 +55,7 @@ type PostgresConfig struct {
 	Params      map[string]string
 	Namespace   string
 	Concurrency StoreConcurrencyOptions
+	Logger      *slog.Logger
 }
 
 // NewSQLiteStore creates a new SQLite-based KV store
@@ -56,10 +69,23 @@ func NewSQLiteStore(dbPath string) (types.Store, error) {
 // NewSQLiteStoreWithOptions creates a SQLite-backed KV store with per-instance
 // read/write concurrency limits.
 func NewSQLiteStoreWithOptions(dbPath string, options StoreConcurrencyOptions) (types.Store, error) {
-	return db.NewSQLiteStoreWithOptions(dbPath, db.StoreConcurrencyOptions{
-		ReadConcurrency:  options.ReadConcurrency,
-		WriteConcurrency: options.WriteConcurrency,
-		DisableLimiting:  options.DisableLimiting,
+	return NewSQLiteStoreWithConfig(SQLiteConfig{
+		Path:        dbPath,
+		Concurrency: options,
+	})
+}
+
+// NewSQLiteStoreWithConfig creates a SQLite-backed KV store with optional
+// concurrency and GORM logger configuration.
+func NewSQLiteStoreWithConfig(config SQLiteConfig) (types.Store, error) {
+	return db.NewSQLiteStoreWithConfig(db.SQLiteConfig{
+		Path:   config.Path,
+		Logger: config.Logger,
+		Concurrency: db.StoreConcurrencyOptions{
+			ReadConcurrency:  config.Concurrency.ReadConcurrency,
+			WriteConcurrency: config.Concurrency.WriteConcurrency,
+			DisableLimiting:  config.Concurrency.DisableLimiting,
+		},
 	})
 }
 
@@ -80,6 +106,7 @@ func NewMySQLStore(config MySQLConfig) (types.Store, error) {
 			WriteConcurrency: config.Concurrency.WriteConcurrency,
 			DisableLimiting:  config.Concurrency.DisableLimiting,
 		},
+		Logger: config.Logger,
 	})
 }
 
@@ -100,6 +127,7 @@ func NewPostgresStore(config PostgresConfig) (types.Store, error) {
 			WriteConcurrency: config.Concurrency.WriteConcurrency,
 			DisableLimiting:  config.Concurrency.DisableLimiting,
 		},
+		Logger: config.Logger,
 	})
 }
 

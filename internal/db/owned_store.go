@@ -1,6 +1,10 @@
 package db
 
-import "gorm.io/gorm"
+import (
+	"log/slog"
+
+	"gorm.io/gorm"
+)
 
 // openOwnedGormStoreWithOptions matches openOwnedGormStore but allows callers
 // to provide per-instance concurrency options while keeping connection ownership
@@ -8,6 +12,7 @@ import "gorm.io/gorm"
 func openOwnedGormStoreWithOptions(
 	namespace string,
 	options StoreConcurrencyOptions,
+	logger *slog.Logger,
 	open func() (*gorm.DB, error),
 ) (*GormStore, error) {
 	gormDB, err := open()
@@ -22,6 +27,7 @@ func openOwnedGormStoreWithOptions(
 		}
 		return nil, err
 	}
+	store.logger = newModuleLogger(logger)
 
 	return store, nil
 }

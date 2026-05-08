@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"log/slog"
 	"net"
 	"sort"
 	"strconv"
@@ -26,6 +27,7 @@ type MySQLConfig struct {
 	Params      map[string]string
 	Namespace   string
 	Concurrency StoreConcurrencyOptions
+	Logger      *slog.Logger
 }
 
 // MySQLStore wraps GormStore and owns the MySQL connection it opens.
@@ -39,8 +41,10 @@ func NewMySQLStore(config MySQLConfig) (*MySQLStore, error) {
 		return nil, err
 	}
 
-	store, err := openOwnedGormStoreWithOptions(config.Namespace, config.Concurrency, func() (*gorm.DB, error) {
-		gormDB, openErr := gorm.Open(mysql.Open(dsn), &gorm.Config{TranslateError: true})
+	store, err := openOwnedGormStoreWithOptions(config.Namespace, config.Concurrency, config.Logger, func() (*gorm.DB, error) {
+		gormDB, openErr := gorm.Open(mysql.Open(dsn), newOwnedStoreGormConfig(OwnedStoreGormOptions{
+			Logger: config.Logger,
+		}))
 		if openErr != nil {
 			return nil, fmt.Errorf("open mysql: %w", openErr)
 		}

@@ -21,6 +21,7 @@ type GormStore struct {
 	db           *gorm.DB
 	sqlDB        *sql.DB
 	namespace    string
+	logger       moduleLogger
 	readLimiter  *operationLimiter
 	writeLimiter *operationLimiter
 	closed       atomic.Bool
@@ -55,6 +56,7 @@ func NewGormStoreWithOptions(db *gorm.DB, namespace string, options StoreConcurr
 		db:           db,
 		sqlDB:        sqlDB,
 		namespace:    namespace,
+		logger:       newModuleLogger(nil),
 		readLimiter:  newOperationLimiter(options.ReadConcurrency, options.DisableLimiting),
 		writeLimiter: newOperationLimiter(options.WriteConcurrency, options.DisableLimiting),
 	}, nil
@@ -67,6 +69,7 @@ func (s *GormStore) Close() error {
 	if s.closed.Swap(true) {
 		return nil
 	}
+	s.logger.DebugContext(context.Background(), "kv store closed", "namespace", s.namespace)
 	return nil
 }
 
